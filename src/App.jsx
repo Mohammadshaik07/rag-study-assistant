@@ -9,14 +9,19 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Download,
   FileText,
+  Hash,
   HelpCircle,
   Info,
   Layers,
+  Lightbulb,
+  ListChecks,
   Loader2,
   Moon,
   PanelRightClose,
   PanelRightOpen,
+  Power,
   Search,
   Send,
   ShieldAlert,
@@ -24,6 +29,7 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  Tag,
   Trash2,
   Upload,
   X
@@ -131,6 +137,10 @@ function AnswerWithCitations({ text, citations, activeCitationKey, qaId, onSelec
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('rag_theme') || 'dark');
   const [showGuide, setShowGuide] = useState(true);
+  const [autoKeyData, setAutoKeyData] = useState(() => {
+    const saved = localStorage.getItem('rag_auto_key_data');
+    return saved === null ? true : saved === 'true';
+  });
 
   const [documents, setDocuments] = useState([]);
   const [selectedDocIds, setSelectedDocIds] = useState([]);
@@ -145,15 +155,19 @@ export default function App() {
   const [mode, setMode] = useState('auto');
   const [isAsking, setIsAsking] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [extractingDocId, setExtractingDocId] = useState(null);
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
 
-  const [readerOpen, setReaderOpen] = useState(false);
-  const [readerDoc, setReaderDoc] = useState(null);
+  // Right Split Pane: 'insights' (Key Data) or 'reader' (Page Reader)
+  const [rightOpen, setRightOpen] = useState(false);
+  const [rightTab, setRightTab] = useState('insights');
+  const [activeDocId, setActiveDocId] = useState(null);
   const [readerChunks, setReaderChunks] = useState([]);
   const [readerPage, setReaderPage] = useState(1);
+  const [readerFilter, setReaderFilter] = useState('');
   const [highlightedChunkId, setHighlightedChunkId] = useState(null);
   const [activeCitationKey, setActiveCitationKey] = useState(null);
 
@@ -166,8 +180,12 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    localStorage.setItem('rag_auto_key_data', String(autoKeyData));
+  }, [autoKeyData]);
+
+  useEffect(() => {
     if (!toast) return undefined;
-    const t = setTimeout(() => setToast(''), 3200);
+    const t = setTimeout(() => setToast(''), 3400);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -183,10 +201,13 @@ export default function App() {
       const histData = await histRes.json();
 
       if (health.provider) setProviderInfo(health.provider);
-      setDocuments(docsData.documents || []);
+      const list = docsData.documents || [];
+      setDocuments(list);
       setHistory((histData.history || []).slice().reverse());
+      return list;
     } catch {
       setError('Could not connect to the RAG backend server.');
+      return [];
     }
   }
 
@@ -198,11 +219,15 @@ export default function App() {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [history.length]);
 
-  async function openSourceReader(docId, targetPage = 1, targetChunkId = null) {
-    const doc = documents.find((d) => d.id === docId);
-    if (!doc) return;
-    setReaderOpen(true);
-    setReaderDoc(doc);
+  const activeDoc = useMemo(
+    () => documents.find((d) => d.id === activeDocId) || null,
+    [documents, activeDocId]
+  );
+
+  async function openRightPane(docId, tab = 'reader', targetPage = 1, targetChunkId = null) {
+    setRightOpen(true);
+    setRightTab(tab);
+    setActiveDocId(docId);
     setReaderPage(targetPage);
     setHighlightedChunkId(targetChunkId);
 
@@ -211,7 +236,7 @@ export default function App() {
       const data = await res.json();
       setReaderChunks(data.chunks || []);
     } catch {
-      setError('Failed to load source pages.');
+      setError('Failed to load document pages.');
     }
   }
 
@@ -224,6 +249,7 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append('mode', mode);
+      formData.append('extractInsights', String(autoKeyData));
       files.forEach((f) => formData.append('files', f));
 
       const res = await fetch('/api/documents/upload', {
@@ -234,7 +260,18 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || 'Upload failed.');
 
       await refreshAll();
-      setToast(`Indexed ${data.documents?.length || files.length} source file(s) with page citations.`);
+      const uploadedDocs = data.documents || [];
+
+      if (uploadedDocs.length > 0 && autoKeyData) {
+        await openRightPane(uploadedDocs[0].id, 'insights', 1, null);
+        setToast(
+          `Indexed ${uploadedDocs.length} file(s) and extracted Key Data automatically.`
+        );
+      } else {
+        setToast(
+          `Indexed ${uploadedDocs.length} file(s) (Auto Key Data is OFF).`
+        );
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -250,18 +287,43 @@ export default function App() {
       const res = await fetch('/api/documents/load-samples', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode })
+        body: JSON.stringify({ mode, extractInsights: autoKeyData })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load samples.');
-      await refreshAll();
+      const allDocs = await refreshAll();
+      const target = data.loaded?.[0] || allDocs[0];
+      if (target && autoKeyData) {
+        await openRightPane(target.id, 'insights', 1, null);
+      }
       setToast(data.message || 'Sample study notes loaded.');
-      return data.documents || [];
+      return allDocs;
     } catch (err) {
       setError(err.message);
       return [];
     } finally {
       setIsUploading(false);
+    }
+  }
+
+  async function handleExtractInsightsOnDemand(docId) {
+    setError('');
+    setExtractingDocId(docId);
+    try {
+      const res = await fetch(`/api/documents/${docId}/insights`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Key Data extraction failed.');
+      await refreshAll();
+      await openRightPane(docId, 'insights', 1, null);
+      setToast(`Extracted Key Data for ${data.document?.filename}.`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExtractingDocId(null);
     }
   }
 
@@ -281,9 +343,9 @@ export default function App() {
       const res = await fetch(`/api/documents/${docId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Delete failed.');
       setSelectedDocIds((prev) => prev.filter((id) => id !== docId));
-      if (readerDoc?.id === docId) {
-        setReaderOpen(false);
-        setReaderDoc(null);
+      if (activeDocId === docId) {
+        setRightOpen(false);
+        setActiveDocId(null);
       }
       await refreshAll();
       setToast('Removed document from index.');
@@ -344,7 +406,7 @@ export default function App() {
 
   function handleSelectCitation(qaId, cit) {
     setActiveCitationKey(`${qaId}:${cit.index}`);
-    openSourceReader(cit.docId, cit.pageNumber, cit.chunkId);
+    openRightPane(cit.docId, 'reader', cit.pageNumber, cit.chunkId);
   }
 
   function copyAnswer(item) {
@@ -358,6 +420,39 @@ export default function App() {
     setTimeout(() => setCopiedId(null), 1800);
   }
 
+  function exportInsightsMarkdown(doc) {
+    if (!doc?.insights) return;
+    const ins = doc.insights;
+    const md = [
+      `# Key Data Brief: ${doc.filename}`,
+      '',
+      `## Summary`,
+      ins.summary,
+      '',
+      ins.topics?.length ? `## Topics\n${ins.topics.map((t) => `- ${t}`).join('\n')}\n` : '',
+      ins.keyPoints?.length
+        ? `## Key Takeaways\n${ins.keyPoints.map((kp) => `- ${kp.text} (p. ${kp.pageNumber})`).join('\n')}\n`
+        : '',
+      ins.keyMetrics?.length
+        ? `## Metrics & Formulas\n${ins.keyMetrics.map((m) => `- **${m.value}** — ${m.context} (p. ${m.pageNumber})`).join('\n')}\n`
+        : '',
+      ins.keyTerms?.length
+        ? `## Key Terms\n${ins.keyTerms.map((t) => `- **${t.term}**: ${t.context} (p. ${t.pageNumber})`).join('\n')}\n`
+        : ''
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${doc.filename.replace(/\.[^.]+$/, '')}-key-data.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast('Exported Key Data brief as Markdown.');
+  }
+
   const readerPages = useMemo(() => {
     const map = new Map();
     for (const c of readerChunks) {
@@ -367,12 +462,17 @@ export default function App() {
     return [...map.entries()].sort((a, b) => a[0] - b[0]);
   }, [readerChunks]);
 
-  const currentPageChunks = useMemo(() => {
+  const displayedReaderChunks = useMemo(() => {
+    const q = readerFilter.trim().toLowerCase();
+    if (q) {
+      return readerChunks.filter((c) => c.content.toLowerCase().includes(q));
+    }
     return readerChunks.filter((c) => c.page_number === readerPage);
-  }, [readerChunks, readerPage]);
+  }, [readerChunks, readerPage, readerFilter]);
 
   return (
-    <div className={`app-shell ${readerOpen ? 'with-reader' : ''}`}>
+    <div className={`app-shell ${rightOpen ? 'with-reader' : ''}`}>
+      {/* LEFT SIDEBAR: Upload, Key Data Toggle, Sources & Guardrail */}
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-icon">
@@ -380,14 +480,43 @@ export default function App() {
           </div>
           <div className="brand-copy">
             <h1>RAG Study Studio</h1>
-            <p>Cited Answers &amp; Hallucination Gate</p>
+            <p>Key Data + Grounded Citations</p>
           </div>
         </div>
 
         <section className="panel">
           <div className="panel-header">
-            <span>1. Study Sources</span>
+            <span>1. Upload Study Sources</span>
             <span className="pill subtle">PDF • MD • TXT</span>
+          </div>
+
+          {/* ON / OFF TOGGLE FOR AUTO KEY DATA EXTRACTION */}
+          <div className="toggle-card">
+            <div className="toggle-info">
+              <div className="toggle-title">
+                <Lightbulb size={14} />
+                <strong>Auto Key Data on Upload</strong>
+              </div>
+              <span>
+                {autoKeyData
+                  ? 'Extracts summary, metrics & key points right after upload'
+                  : 'Paused — upload skips extraction (can extract manually later)'}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoKeyData}
+              className={`switch-btn ${autoKeyData ? 'on' : 'off'}`}
+              onClick={() => {
+                const next = !autoKeyData;
+                setAutoKeyData(next);
+                setToast(`Auto Key Data on Upload turned ${next ? 'ON' : 'OFF'}.`);
+              }}
+            >
+              <Power size={12} />
+              {autoKeyData ? 'ON' : 'OFF'}
+            </button>
           </div>
 
           <div
@@ -415,14 +544,16 @@ export default function App() {
             {isUploading ? (
               <div className="dropzone-content">
                 <Loader2 className="spin" size={22} />
-                <strong>Indexing pages...</strong>
-                <span>Extracting text &amp; embeddings</span>
+                <strong>
+                  {autoKeyData ? 'Indexing & extracting key data...' : 'Indexing pages...'}
+                </strong>
+                <span>Preserving page metadata</span>
               </div>
             ) : (
               <div className="dropzone-content">
                 <Upload size={20} />
                 <strong>Drop PDFs or notes here</strong>
-                <span>Click to browse • Page metadata preserved</span>
+                <span>Click to browse • Instant RAG indexing</span>
               </div>
             )}
           </div>
@@ -455,19 +586,20 @@ export default function App() {
           {documents.length === 0 ? (
             <div className="empty-docs-box">
               <p>No documents indexed yet.</p>
-              <span>Load the 2 sample study guides above or upload your own PDF/notes.</span>
+              <span>Upload a PDF/note or load the sample study guides above.</span>
             </div>
           ) : (
             <div className="doc-list">
               {documents.map((doc) => {
                 const checked = selectedDocIds.includes(doc.id);
-                const isReading = readerOpen && readerDoc?.id === doc.id;
+                const isActive = rightOpen && activeDocId === doc.id;
+                const hasInsights = Boolean(doc.insights);
                 return (
                   <div
                     key={doc.id}
-                    className={`doc-item ${checked ? 'selected' : ''} ${isReading ? 'reading' : ''}`}
+                    className={`doc-item ${checked ? 'selected' : ''} ${isActive ? 'reading' : ''}`}
                   >
-                    <label className="doc-check" title="Filter search to this source">
+                    <label className="doc-check" title="Filter Q&A search to this document">
                       <input
                         type="checkbox"
                         checked={checked}
@@ -486,9 +618,26 @@ export default function App() {
                     <div className="doc-actions">
                       <button
                         type="button"
+                        className={`icon-btn ${hasInsights ? 'has-insights' : ''}`}
+                        title={hasInsights ? 'View Extracted Key Data' : 'Extract Key Data'}
+                        onClick={() =>
+                          hasInsights
+                            ? openRightPane(doc.id, 'insights', 1, null)
+                            : handleExtractInsightsOnDemand(doc.id)
+                        }
+                        disabled={extractingDocId === doc.id}
+                      >
+                        {extractingDocId === doc.id ? (
+                          <Loader2 size={14} className="spin" />
+                        ) : (
+                          <Lightbulb size={14} />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         className="icon-btn"
-                        title="Open in Source Reader"
-                        onClick={() => openSourceReader(doc.id, 1, null)}
+                        title="Open in Page Reader"
+                        onClick={() => openRightPane(doc.id, 'reader', 1, null)}
                       >
                         <BookOpen size={14} />
                       </button>
@@ -569,27 +718,38 @@ export default function App() {
         </section>
       </aside>
 
+      {/* CENTER WORKSPACE: Guided Q&A + Grounding Inspector */}
       <main className="main-area">
         <header className="topbar">
-          <div className="topbar-left">
-            <div>
-              <h2>Grounded Study Workspace</h2>
-              <span className="subtitle">
-                {selectedDocIds.length > 0
-                  ? `Filtering to ${selectedDocIds.length} selected document(s)`
-                  : `Searching across ${documents.length} uploaded document(s)`}
-              </span>
-            </div>
+          <div>
+            <h2>Grounded Study Workspace</h2>
+            <span className="subtitle">
+              {selectedDocIds.length > 0
+                ? `Filtering to ${selectedDocIds.length} selected document(s)`
+                : `Searching across ${documents.length} uploaded document(s)`}
+            </span>
           </div>
 
           <div className="topbar-right">
             <button
               type="button"
+              className={`btn-ghost ${autoKeyData ? 'pill-on' : ''}`}
+              onClick={() => {
+                const next = !autoKeyData;
+                setAutoKeyData(next);
+                setToast(`Auto Key Data on Upload turned ${next ? 'ON' : 'OFF'}.`);
+              }}
+              title="Toggle automatic Key Data extraction on upload"
+            >
+              <Lightbulb size={14} /> Key Data: {autoKeyData ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              type="button"
               className="btn-ghost"
               onClick={() => setShowGuide((v) => !v)}
-              title="Toggle 3-step pipeline guide"
             >
-              <Info size={14} /> {showGuide ? 'Hide Guide' : 'How It Works'}
+              <Info size={14} /> {showGuide ? 'Hide Guide' : 'Guide'}
             </button>
 
             {documents.length > 0 && (
@@ -597,13 +757,18 @@ export default function App() {
                 type="button"
                 className="btn-ghost"
                 onClick={() =>
-                  readerOpen
-                    ? setReaderOpen(false)
-                    : openSourceReader(readerDoc?.id || documents[0].id, 1, null)
+                  rightOpen
+                    ? setRightOpen(false)
+                    : openRightPane(
+                        activeDocId || documents[0].id,
+                        documents[0].insights ? 'insights' : 'reader',
+                        1,
+                        null
+                      )
                 }
               >
-                {readerOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-                {readerOpen ? 'Close Reader' : 'Source Reader'}
+                {rightOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+                {rightOpen ? 'Close Panel' : 'Key Data & Reader'}
               </button>
             )}
 
@@ -629,8 +794,8 @@ export default function App() {
             <div className="guide-step">
               <span className="step-num">1</span>
               <div>
-                <strong>Upload or Load Notes</strong>
-                <span>PDFs &amp; Markdown are chunked with page numbers</span>
+                <strong>Upload Notes + Key Data</strong>
+                <span>Auto-extracts summary, metrics &amp; takeaways (toggle ON/OFF)</span>
               </div>
             </div>
             <ArrowRight size={14} className="guide-arrow" />
@@ -645,7 +810,7 @@ export default function App() {
             <div className="guide-step">
               <span className="step-num">3</span>
               <div>
-                <strong>Click [1] Citations</strong>
+                <strong>Inspect [1] Citations</strong>
                 <span>Opens the exact highlighted source page in the Reader</span>
               </div>
             </div>
@@ -675,11 +840,11 @@ export default function App() {
               <div className="hero-badge">
                 <ShieldCheck size={28} />
               </div>
-              <h3>Ask questions grounded strictly in your study notes</h3>
+              <h3>Upload notes to get instant Key Data &amp; cited answers</h3>
               <p>
-                Every claim is verified against retrieved passages, scored for faithfulness, and
-                linked to the exact page. If your notes don&apos;t cover a topic, it safely answers{' '}
-                <strong>&ldquo;I don&apos;t know&rdquo;</strong>.
+                Every uploaded PDF or note can automatically surface key takeaways, formulas, and
+                study questions — and every Q&amp;A response verifies its claims or says{' '}
+                <strong>&ldquo;I don&apos;t know&rdquo;</strong> when evidence is missing.
               </p>
 
               {documents.length === 0 && (
@@ -690,7 +855,7 @@ export default function App() {
                   disabled={isUploading || isAsking}
                 >
                   <Sparkles size={16} />
-                  1-Click Interactive Demo (Loads Sample Notes &amp; Runs Query)
+                  1-Click Interactive Demo (Load Notes, Extract Key Data &amp; Ask)
                 </button>
               )}
 
@@ -798,7 +963,8 @@ export default function App() {
                                 )
                               }
                             >
-                              Retry with lower threshold ({Math.max(10, Math.round((item.topSimilarity - 0.03) * 100))}%)
+                              Retry with lower threshold (
+                              {Math.max(10, Math.round((item.topSimilarity - 0.03) * 100))}%)
                             </button>
                           )}
                         </div>
@@ -814,7 +980,9 @@ export default function App() {
                   {citedList.length > 0 && (
                     <div className="citations-bar">
                       <span className="citations-label">
-                        {isDeclined ? 'Closest checked pages (below gate):' : 'Click a source to inspect in Reader:'}
+                        {isDeclined
+                          ? 'Closest checked pages (below gate):'
+                          : 'Click a source to inspect in Reader:'}
                       </span>
                       <div className="citation-pills-wrap">
                         {citedList.map((cit) => {
@@ -868,91 +1036,298 @@ export default function App() {
         </form>
       </main>
 
-      {readerOpen && readerDoc && (
+      {/* RIGHT PANE: Key Data Insights + Interactive Page Reader */}
+      {rightOpen && activeDoc && (
         <aside className="reader-pane">
           <div className="reader-header">
             <div className="reader-title">
               <Layers size={16} />
               <div>
-                <h3 title={readerDoc.filename}>{readerDoc.filename}</h3>
+                <h3 title={activeDoc.filename}>{activeDoc.filename}</h3>
                 <span>
-                  Page {readerPage} of {readerPages.length || readerDoc.page_count}
+                  {activeDoc.page_count} page(s) • {activeDoc.chunk_count} chunks
                 </span>
               </div>
             </div>
             <button
               type="button"
               className="icon-btn"
-              title="Close Source Reader"
-              onClick={() => setReaderOpen(false)}
+              title="Close Right Panel"
+              onClick={() => setRightOpen(false)}
             >
               <X size={17} />
             </button>
           </div>
 
-          <div className="reader-nav">
+          <div className="right-tabs">
             <button
               type="button"
-              className="btn-inline"
-              disabled={readerPage <= 1}
-              onClick={() => {
-                setReaderPage((p) => Math.max(1, p - 1));
-                setHighlightedChunkId(null);
-              }}
+              className={rightTab === 'insights' ? 'active' : ''}
+              onClick={() => setRightTab('insights')}
             >
-              <ChevronLeft size={14} /> Prev Page
+              <Lightbulb size={13} /> Key Data
             </button>
-
-            <div className="page-dots">
-              {readerPages.map(([pNum]) => (
-                <button
-                  key={pNum}
-                  type="button"
-                  className={`page-dot ${pNum === readerPage ? 'active' : ''}`}
-                  onClick={() => {
-                    setReaderPage(pNum);
-                    setHighlightedChunkId(null);
-                  }}
-                >
-                  {pNum}
-                </button>
-              ))}
-            </div>
-
             <button
               type="button"
-              className="btn-inline"
-              disabled={readerPage >= readerPages.length}
-              onClick={() => {
-                setReaderPage((p) => Math.min(readerPages.length, p + 1));
-                setHighlightedChunkId(null);
-              }}
+              className={rightTab === 'reader' ? 'active' : ''}
+              onClick={() => setRightTab('reader')}
             >
-              Next Page <ChevronRight size={14} />
+              <BookOpen size={13} /> Page Reader
             </button>
           </div>
 
-          <div className="reader-body">
-            {currentPageChunks.length === 0 ? (
-              <p className="muted-empty">Loading page content...</p>
-            ) : (
-              currentPageChunks.map((chunk) => {
-                const isHl = chunk.id === highlightedChunkId;
-                return (
-                  <div
-                    key={chunk.id}
-                    className={`reader-chunk ${isHl ? 'highlighted-passage' : ''}`}
+          {rightTab === 'insights' ? (
+            <div className="reader-body">
+              {!activeDoc.insights ? (
+                <div className="no-insights-box">
+                  <Lightbulb size={28} />
+                  <h4>Key Data Not Extracted Yet</h4>
+                  <p>
+                    This document was uploaded while <strong>Auto Key Data</strong> was turned OFF.
+                    You can extract its summary, metrics, terms, and study questions right now.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => handleExtractInsightsOnDemand(activeDoc.id)}
+                    disabled={extractingDocId === activeDoc.id}
                   >
-                    <div className="reader-chunk-meta">
-                      <span>Chunk #{chunk.chunk_index + 1}</span>
-                      {isHl && <span className="cited-badge">Cited Passage</span>}
-                    </div>
-                    <p>{chunk.content}</p>
+                    {extractingDocId === activeDoc.id ? (
+                      <Loader2 size={15} className="spin" />
+                    ) : (
+                      <Sparkles size={15} />
+                    )}
+                    Extract Key Data Now
+                  </button>
+                </div>
+              ) : (
+                <div className="insights-stack">
+                  <div className="insights-toolbar">
+                    <span className="pill subtle">
+                      Extracted via {activeDoc.insights.generatedBy}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-inline"
+                      onClick={() => exportInsightsMarkdown(activeDoc)}
+                    >
+                      <Download size={12} /> Export .md
+                    </button>
                   </div>
-                );
-              })
-            )}
-          </div>
+
+                  <div className="insight-card">
+                    <div className="insight-label">Executive Summary</div>
+                    <p className="insight-summary">{activeDoc.insights.summary}</p>
+                  </div>
+
+                  {activeDoc.insights.topics?.length > 0 && (
+                    <div className="insight-card">
+                      <div className="insight-label">
+                        <Tag size={12} /> Topics Covered
+                      </div>
+                      <div className="tag-wrap">
+                        {activeDoc.insights.topics.map((topic) => (
+                          <button
+                            key={topic}
+                            type="button"
+                            className="topic-chip"
+                            onClick={() => handleAsk(`Explain ${topic} based on ${activeDoc.filename}.`)}
+                            title="Click to ask about this topic"
+                          >
+                            {topic}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeDoc.insights.keyPoints?.length > 0 && (
+                    <div className="insight-card">
+                      <div className="insight-label">
+                        <ListChecks size={12} /> Important Key Takeaways
+                      </div>
+                      <div className="takeaway-list">
+                        {activeDoc.insights.keyPoints.map((kp, i) => (
+                          <div key={i} className={`takeaway-item imp-${kp.importance}`}>
+                            <p>{kp.text}</p>
+                            <button
+                              type="button"
+                              className="page-jump-btn"
+                              onClick={() =>
+                                openRightPane(activeDoc.id, 'reader', kp.pageNumber, null)
+                              }
+                            >
+                              p. {kp.pageNumber}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeDoc.insights.keyMetrics?.length > 0 && (
+                    <div className="insight-card">
+                      <div className="insight-label">
+                        <Hash size={12} /> Key Metrics, Formulas &amp; Numbers
+                      </div>
+                      <div className="metrics-list">
+                        {activeDoc.insights.keyMetrics.map((m, i) => (
+                          <button
+                            key={i}
+                            type="button"
+                            className="metric-item-btn"
+                            onClick={() =>
+                              openRightPane(activeDoc.id, 'reader', m.pageNumber, null)
+                            }
+                          >
+                            <div className="metric-head">
+                              <code>{m.value}</code>
+                              <span>p. {m.pageNumber}</span>
+                            </div>
+                            <p>{m.context}</p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeDoc.insights.keyTerms?.length > 0 && (
+                    <div className="insight-card">
+                      <div className="insight-label">Key Terms &amp; Concepts</div>
+                      <div className="terms-list">
+                        {activeDoc.insights.keyTerms.map((t, i) => (
+                          <div key={i} className="term-item">
+                            <div className="term-head">
+                              <strong>{t.term}</strong>
+                              <button
+                                type="button"
+                                className="page-jump-btn"
+                                onClick={() =>
+                                  openRightPane(activeDoc.id, 'reader', t.pageNumber, null)
+                                }
+                              >
+                                p. {t.pageNumber}
+                              </button>
+                            </div>
+                            <p>{t.context}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeDoc.insights.suggestedQuestions?.length > 0 && (
+                    <div className="insight-card">
+                      <div className="insight-label">
+                        <Sparkles size={12} /> 1-Click Study Questions
+                      </div>
+                      <div className="suggested-q-list">
+                        {activeDoc.insights.suggestedQuestions.map((sq) => (
+                          <button
+                            key={sq}
+                            type="button"
+                            className="suggested-q-btn"
+                            onClick={() => handleAsk(sq)}
+                          >
+                            {sq}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="reader-search">
+                <Search size={13} />
+                <input
+                  type="text"
+                  value={readerFilter}
+                  onChange={(e) => setReaderFilter(e.target.value)}
+                  placeholder="Search inside this document..."
+                />
+                {readerFilter && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => setReaderFilter('')}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              {!readerFilter && (
+                <div className="reader-nav">
+                  <button
+                    type="button"
+                    className="btn-inline"
+                    disabled={readerPage <= 1}
+                    onClick={() => {
+                      setReaderPage((p) => Math.max(1, p - 1));
+                      setHighlightedChunkId(null);
+                    }}
+                  >
+                    <ChevronLeft size={14} /> Prev
+                  </button>
+
+                  <div className="page-dots">
+                    {readerPages.map(([pNum]) => (
+                      <button
+                        key={pNum}
+                        type="button"
+                        className={`page-dot ${pNum === readerPage ? 'active' : ''}`}
+                        onClick={() => {
+                          setReaderPage(pNum);
+                          setHighlightedChunkId(null);
+                        }}
+                      >
+                        {pNum}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn-inline"
+                    disabled={readerPage >= readerPages.length}
+                    onClick={() => {
+                      setReaderPage((p) => Math.min(readerPages.length, p + 1));
+                      setHighlightedChunkId(null);
+                    }}
+                  >
+                    Next <ChevronRight size={14} />
+                  </button>
+                </div>
+              )}
+
+              <div className="reader-body">
+                {displayedReaderChunks.length === 0 ? (
+                  <p className="muted-empty">No matching chunks on this page/filter.</p>
+                ) : (
+                  displayedReaderChunks.map((chunk) => {
+                    const isHl = chunk.id === highlightedChunkId;
+                    return (
+                      <div
+                        key={chunk.id}
+                        className={`reader-chunk ${isHl ? 'highlighted-passage' : ''}`}
+                      >
+                        <div className="reader-chunk-meta">
+                          <span>
+                            Page {chunk.page_number} • Chunk #{chunk.chunk_index + 1}
+                          </span>
+                          {isHl && <span className="cited-badge">Cited Passage</span>}
+                        </div>
+                        <p>{chunk.content}</p>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </aside>
       )}
     </div>

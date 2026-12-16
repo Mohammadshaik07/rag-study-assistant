@@ -10,13 +10,16 @@ import {
   clearQaHistory,
   createDatabase,
   deleteDocument,
+  getDocumentById,
   getDocumentChunks,
   insertDocumentWithChunks,
   listDocuments,
-  listQaHistory
+  listQaHistory,
+  updateDocumentInsights
 } from './db.js';
 import { embedTexts, getProviderStatus } from './embeddings.js';
 import { extractDocumentPages } from './extractor.js';
+import { extractDocumentKeyData } from './insights.js';
 import { answerQuestion } from './rag.js';
 import { SAMPLE_STUDY_NOTES } from './sampleData.js';
 
@@ -35,7 +38,7 @@ export function createApp(dbPath) {
   app.use(cors());
   app.use(express.json({ limit: '2mb' }));
 
-  async function ingestDocument({ filename, buffer, mode = 'auto' }) {
+  async function ingestDocument({ filename, buffer, mode = 'auto', extractInsights = true }) {
     const { fileType, pages } = await extractDocumentPages(filename, buffer);
     if (pages.length === 0) {
       throw new Error(`No readable text found in "${filename}".`);
@@ -46,6 +49,10 @@ export function createApp(dbPath) {
       rawChunks.map((c) => c.content),
       mode
     );
+
+    const insights = extractInsights
+      ? await extractDocumentKeyData({ filename, pages, mode })
+      : null;
 
     const docId = crypto.randomUUID();
     const charCount = pages.reduce((sum, p) => sum + p.text.length, 0);
@@ -63,6 +70,7 @@ export function createApp(dbPath) {
       pageCount: pages.length,
       charCount,
       embeddingMode,
+      insights,
       createdAt: new Date().toISOString()
     };
 
@@ -103,12 +111,14 @@ export function createApp(dbPath) {
       }
 
       const mode = req.body?.mode || 'auto';
+      const extractInsights = req.body?.extractInsights !== 'false' && req.body?.extractInsights !== false;
       const ingested = [];
       for (const file of files) {
         const doc = await ingestDocument({
           filename: file.originalname,
           buffer: file.buffer,
-          mode
+          mode,
+          extractInsights
         });
         ingested.push(doc);
       }
@@ -123,6 +133,7 @@ export function createApp(dbPath) {
     try {
       const existing = new Set(listDocuments(db).map((d) => d.filename));
       const mode = req.body?.mode || 'auto';
+      const extractInsights = req.body?.extractInsights !== false && req.body?.extractInsights !== 'false';
       const loaded = [];
 
       for (const sample of SAMPLE_STUDY_NOTES) {
@@ -130,7 +141,8 @@ export function createApp(dbPath) {
         const doc = await ingestDocument({
           filename: sample.filename,
           buffer: Buffer.from(sample.content, 'utf8'),
-          mode
+          mode,
+          extractInsights
         });
         loaded.push(doc);
       }
@@ -140,6 +152,34 @@ export function createApp(dbPath) {
         documents: listDocuments(db),
         message: loaded.length > 0 ? `Loaded ${loaded.length} sample study documents.` : 'Sample study documents are already loaded.'
       });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/documents/:id/insights', async (req, res) => {
+    try {
+      const doc = getDocumentById(db, req.params.id);
+      if (!doc) return res.status(404).json({ error: 'Document not found.' });
+
+      const chunks = getDocumentChunks(db, doc.id);
+      const pageMap = new Map();
+      for (const c of chunks) {
+        if (!pageMap.has(c.page_number)) pageMap.set(c.page_number, []);
+        pageMap.get(c.page_number).push(c.content);
+      }
+      const pages = [...pageMap.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([pageNumber, parts]) => ({ pageNumber, text: parts.join('\n') }));
+
+      const insights = await extractDocumentKeyData({
+        filename: doc.filename,
+        pages,
+        mode: req.body?.mode || 'auto'
+      });
+
+      const updated = updateDocumentInsights(db, doc.id, insights);
+      res.json({ document: updated });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

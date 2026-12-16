@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chunkPages } from '../server/chunker.js';
-import { createDatabase, insertDocumentWithChunks, listDocuments } from '../server/db.js';
+import { createDatabase, insertDocumentWithChunks, listDocuments, updateDocumentInsights } from '../server/db.js';
 import { embedTexts } from '../server/embeddings.js';
 import { extractDocumentPages } from '../server/extractor.js';
+import { extractDocumentKeyData } from '../server/insights.js';
 import { answerQuestion } from '../server/rag.js';
 import { SAMPLE_STUDY_NOTES } from '../server/sampleData.js';
 
@@ -23,6 +24,24 @@ test('chunkPages preserves page metadata and overlap', () => {
   assert.ok(chunks.length >= 3);
   assert.equal(chunks[0].pageNumber, 1);
   assert.equal(chunks[chunks.length - 1].pageNumber, 2);
+});
+
+test('extractDocumentKeyData extracts summary, takeaways, metrics, terms, and study questions', async () => {
+  const sample = SAMPLE_STUDY_NOTES[0];
+  const { pages } = await extractDocumentPages(sample.filename, Buffer.from(sample.content, 'utf8'));
+  const insights = await extractDocumentKeyData({
+    filename: sample.filename,
+    pages,
+    mode: 'local'
+  });
+
+  assert.ok(insights.summary.length > 40);
+  assert.ok(insights.keyPoints.length >= 4);
+  assert.ok(insights.keyPoints.every((kp) => kp.pageNumber >= 1));
+  assert.ok(insights.topics.length >= 2);
+  assert.ok(insights.keyMetrics.some((m) => /W\s*\+\s*R\s*>\s*N/.test(m.value)));
+  assert.ok(insights.keyTerms.length >= 2);
+  assert.ok(insights.suggestedQuestions.length >= 2);
 });
 
 test('RAG pipeline cites relevant sources and declines out-of-scope questions with "I don\'t know"', async () => {
@@ -48,6 +67,7 @@ test('RAG pipeline cites relevant sources and declines out-of-scope questions wi
         pageCount: pages.length,
         charCount: sample.content.length,
         embeddingMode: 'local',
+        insights: null,
         createdAt: new Date().toISOString()
       },
       rawChunks.map((c, idx) => ({
@@ -58,6 +78,13 @@ test('RAG pipeline cites relevant sources and declines out-of-scope questions wi
       }))
     );
   }
+
+  // Verify on-demand insights update works cleanly
+  const sample0 = SAMPLE_STUDY_NOTES[0];
+  const { pages } = await extractDocumentPages(sample0.filename, Buffer.from(sample0.content, 'utf8'));
+  const insights = await extractDocumentKeyData({ filename: sample0.filename, pages, mode: 'local' });
+  const updatedDoc = updateDocumentInsights(db, sample0.filename, insights);
+  assert.ok(updatedDoc.insights?.summary);
 
   assert.equal(listDocuments(db).length, 2);
 

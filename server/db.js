@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+function ensureColumn(db, tableName, columnName, definition) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all().map((c) => c.name);
+  if (!cols.includes(columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition};`);
+  }
+}
+
 export function createDatabase(dbPath) {
   const resolved = dbPath || path.resolve(process.cwd(), 'data', 'rag_assistant.sqlite');
   if (resolved !== ':memory:') {
@@ -21,6 +28,7 @@ export function createDatabase(dbPath) {
       chunk_count INTEGER NOT NULL DEFAULT 0,
       char_count INTEGER NOT NULL DEFAULT 0,
       embedding_mode TEXT NOT NULL DEFAULT 'local',
+      insights_json TEXT DEFAULT '',
       created_at TEXT NOT NULL
     );
 
@@ -55,17 +63,46 @@ export function createDatabase(dbPath) {
     );
   `);
 
+  ensureColumn(db, 'documents', 'insights_json', "TEXT DEFAULT ''");
+
   return db;
 }
 
 export function listDocuments(db) {
   return db
     .prepare(
-      `SELECT id, filename, file_type, page_count, chunk_count, char_count, embedding_mode, created_at
+      `SELECT id, filename, file_type, page_count, chunk_count, char_count, embedding_mode, insights_json, created_at
        FROM documents
        ORDER BY created_at DESC`
     )
-    .all();
+    .all()
+    .map((d) => ({
+      ...d,
+      insights: d.insights_json ? JSON.parse(d.insights_json) : null
+    }));
+}
+
+export function getDocumentById(db, docId) {
+  const row = db
+    .prepare(
+      `SELECT id, filename, file_type, page_count, chunk_count, char_count, embedding_mode, insights_json, created_at
+       FROM documents
+       WHERE id = ?`
+    )
+    .get(docId);
+  if (!row) return null;
+  return {
+    ...row,
+    insights: row.insights_json ? JSON.parse(row.insights_json) : null
+  };
+}
+
+export function updateDocumentInsights(db, docId, insights) {
+  db.prepare('UPDATE documents SET insights_json = ? WHERE id = ?').run(
+    insights ? JSON.stringify(insights) : '',
+    docId
+  );
+  return getDocumentById(db, docId);
 }
 
 export function getDocumentChunks(db, docId) {
@@ -81,8 +118,8 @@ export function getDocumentChunks(db, docId) {
 
 export function insertDocumentWithChunks(db, doc, chunks) {
   const insertDoc = db.prepare(`
-    INSERT INTO documents (id, filename, file_type, page_count, chunk_count, char_count, embedding_mode, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO documents (id, filename, file_type, page_count, chunk_count, char_count, embedding_mode, insights_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertChunk = db.prepare(`
@@ -100,6 +137,7 @@ export function insertDocumentWithChunks(db, doc, chunks) {
       chunks.length,
       doc.charCount,
       doc.embeddingMode,
+      doc.insights ? JSON.stringify(doc.insights) : '',
       doc.createdAt
     );
 
