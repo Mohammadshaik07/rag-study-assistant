@@ -135,7 +135,7 @@ function AnswerWithCitations({ text, citations, activeCitationKey, qaId, onSelec
 }
 
 export default function App() {
-  const [theme, setTheme] = useState(() => localStorage.getItem('rag_theme') || 'dark');
+  const [theme, setTheme] = useState(() => localStorage.getItem('rag_theme') || 'light');
   const [showGuide, setShowGuide] = useState(true);
   const [autoKeyData, setAutoKeyData] = useState(() => {
     const saved = localStorage.getItem('rag_auto_key_data');
@@ -354,7 +354,7 @@ export default function App() {
     }
   }
 
-  async function handleAsk(promptOverride = null, thresholdOverride = null) {
+  async function handleAsk(promptOverride = null, thresholdOverride = null, autoLoadIfEmpty = false) {
     const q = (promptOverride ?? question).trim();
     if (!q || isAsking) return;
 
@@ -366,6 +366,10 @@ export default function App() {
     if (!promptOverride) setQuestion('');
 
     try {
+      if (autoLoadIfEmpty && documents.length === 0) {
+        await handleLoadSamples();
+      }
+
       const res = await fetch('/api/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -867,7 +871,7 @@ export default function App() {
                       key={item.title}
                       type="button"
                       className="sample-chip"
-                      onClick={() => handleAsk(item.question)}
+                      onClick={() => handleAsk(item.question, null, true)}
                     >
                       <strong>{item.title}</strong>
                       <span>{item.question}</span>
@@ -882,7 +886,7 @@ export default function App() {
                       key={item.title}
                       type="button"
                       className="sample-chip warn"
-                      onClick={() => handleAsk(item.question)}
+                      onClick={() => handleAsk(item.question, null, true)}
                     >
                       <strong>{item.title}</strong>
                       <span>{item.question}</span>

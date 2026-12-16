@@ -221,8 +221,17 @@ export function listQaHistory(db, limit = 50) {
     .all(limit);
 
   return rows.map((r) => ({
-    ...r,
-    citations: JSON.parse(r.citations_json)
+    id: r.id,
+    question: r.question,
+    answer: r.answer,
+    status: r.status,
+    confidence: r.confidence,
+    groundingScore: r.grounding_score,
+    topSimilarity: r.top_similarity,
+    threshold: r.threshold,
+    citations: JSON.parse(r.citations_json),
+    providerMode: r.provider_mode,
+    createdAt: r.created_at
   }));
 }
 

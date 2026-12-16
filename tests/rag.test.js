@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chunkPages } from '../server/chunker.js';
-import { createDatabase, insertDocumentWithChunks, listDocuments, updateDocumentInsights } from '../server/db.js';
+import { createDatabase, insertDocumentWithChunks, listDocuments, listQaHistory, updateDocumentInsights } from '../server/db.js';
 import { embedTexts } from '../server/embeddings.js';
 import { extractDocumentPages } from '../server/extractor.js';
 import { extractDocumentKeyData } from '../server/insights.js';
@@ -113,6 +113,12 @@ test('RAG pipeline cites relevant sources and declines out-of-scope questions wi
   assert.equal(outOfScope.status, 'declined');
   assert.equal(outOfScope.confidence, 'None');
   assert.match(outOfScope.answer, /I don't know/i);
+
+  const hist = listQaHistory(db);
+  assert.equal(hist.length, 2);
+  assert.equal(typeof hist[0].groundingScore, 'number');
+  assert.equal(typeof hist[0].topSimilarity, 'number');
+  assert.equal(typeof hist[0].providerMode, 'string');
 
   db.close();
 });
